@@ -2677,6 +2677,7 @@ PAGE = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OnlyScans</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+CiAgPHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMxZjNhNWYiLz4KICA8cGF0aCBmaWxsPSIjZmZmIiBkPSJNNSA0MVYzNXEwLTQgNC01bDktMi42IDYuNC04LjZRMjYuNiAxNiAzMC41IDE2SDQwcTMuOCAwIDYgM2w1LjQgOC4xIDUuMiAxLjJRNjAgMjkuMiA2MCAzM3Y4cTAgMi0yIDJIN3EtMiAwLTItMnoiLz4KICA8cGF0aCBmaWxsPSIjMWYzYTVmIiBkPSJNMjEuNiAyNy42IDI2LjQgMjFxLjgtMS4yIDIuMy0xLjJIMzJ2Ny44ek0zNC42IDE5LjhINDBxMS42IDAgMi41IDEuM2w0LjYgNi41SDM0LjZ6Ii8+CiAgPGNpcmNsZSBjeD0iMTgiIGN5PSI0MyIgcj0iOC42IiBmaWxsPSIjMWYzYTVmIi8+PGNpcmNsZSBjeD0iMTgiIGN5PSI0MyIgcj0iNS42IiBmaWxsPSIjZmZmIi8+PGNpcmNsZSBjeD0iMTgiIGN5PSI0MyIgcj0iMiIgZmlsbD0iIzFmM2E1ZiIvPgogIDxjaXJjbGUgY3g9IjQ3IiBjeT0iNDMiIHI9IjguNiIgZmlsbD0iIzFmM2E1ZiIvPjxjaXJjbGUgY3g9IjQ3IiBjeT0iNDMiIHI9IjUuNiIgZmlsbD0iI2ZmZiIvPjxjaXJjbGUgY3g9IjQ3IiBjeT0iNDMiIHI9IjIiIGZpbGw9IiMxZjNhNWYiLz4KPC9zdmc+Cg==">
 <style>
 :root { --bg:#f4f6f8; --panel:#fff; --ink:#1f2933; --muted:#6b7785; --line:#dde3e9;
         --brand:#1f3a5f; --brand2:#2c5d8f; --ok:#1e7d4f; --warn:#b26b00; --bad:#b02a37;

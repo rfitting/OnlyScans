@@ -54,6 +54,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "OnlyScans.exe --list-ports failed" }
           .\OnlyScans.exe --version
 
+      - name: Check the program icon is embedded
+        run: python -c "import ctypes, os; k = ctypes.windll.kernel32; k.LoadLibraryExW.restype = ctypes.c_void_p; k.FindResourceW.restype = ctypes.c_void_p; k.FindResourceW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]; h = k.LoadLibraryExW(os.path.abspath('OnlyScans.exe'), None, 2); r = k.FindResourceW(h, 1, 14); print('icon resource:', bool(r)); assert h and r, 'no icon in OnlyScans.exe'"
+
       - name: Build the test J2534 driver (32-bit)
         uses: ilammy/msvc-dev-cmd@v1
         with:

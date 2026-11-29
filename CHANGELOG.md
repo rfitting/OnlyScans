@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.2.1 - 2026-11-29
+
+- New app icon (a car): shows on OnlyScans.exe, shortcuts, the taskbar and the browser tab. The website has it too.
+
 ## v1.2.0 - 2026-11-24
 
 - **Self-updating:** on launch OnlyScans checks GitHub for a newer release and shows a green bar. **Update now** downloads it, checks it against GitHub's size and SHA-256 checksum, swaps itself out and restarts. Copies of v1.1.0 or older need to download v1.2.0 by hand once.

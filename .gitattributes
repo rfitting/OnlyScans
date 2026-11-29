@@ -6,3 +6,6 @@
 *.yml text eol=lf
 *.md text eol=lf
 *.lock text eol=lf
+*.ico binary
+*.res binary
+*.png binary
