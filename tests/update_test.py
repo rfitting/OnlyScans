@@ -84,6 +84,11 @@ try:
             break
         time.sleep(0.5)
     print("running", before, "| offered", update and update["version"])
+    # Garage data saved in the old version must all be there after the update.
+    car = api(tok, "/api/garage/add", {"name": "Kathy's car", "description": "2010 Toyota RAV4", "vin": "JTMBF4DV0AD000000"})["data"]
+    api(tok, "/api/garage/entry", {"id": car["id"], "entry": {"type": "repair", "at": "2026-12-01", "title": "Replaced PCV hose",
+                                                               "mileage": "148,200", "cost": "$12", "codes": ["P0171"], "notes": "cracked"}})
+    garage_before = api(tok, "/api/garage/car", {"id": car["id"]})["data"]
     assert update and update["version"] == NEW_VERSION and update["can_install"], update
     result = api(tok, "/api/update/install", {})
     print("install:", result)
@@ -94,6 +99,13 @@ try:
     print("after restart:", after["version"], "| update offered:", after["update"])
     assert after["version"] == NEW_VERSION, after["version"]
     assert after["update"] is None
+    garage_after = api(tok2, "/api/garage/car", {"id": car["id"]})["data"]
+    assert garage_after == garage_before, ("garage changed during the update", garage_before, garage_after)
+    backups = os.listdir(os.path.join(work, "roaming", "OnlyScans", "backups"))
+    assert any(n.endswith(f"before-{NEW_VERSION}.json") for n in backups), backups
+    saved = json.load(open(os.path.join(work, "roaming", "OnlyScans", "backups", backups[-1]), encoding="utf-8"))
+    assert saved["cars"][0]["car"]["log"][0]["title"] == "Replaced PCV hose", saved
+    print("garage carried over:", garage_after["name"], "|", len(garage_after["log"]), "entry | backup:", backups[-1])
     assert open(exe, "rb").read() == new_bytes, "exe on disk is not the new build"
     for _ in range(20):
         if not os.path.exists(exe + ".old"):

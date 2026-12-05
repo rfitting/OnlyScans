@@ -2024,6 +2024,8 @@ class AdapterSession:
 #   garage/<car id>.json                 the car (name, VIN, ...) and its log book
 #   garage/scans/<car id>_<entry>.json   the full report of each saved scan
 
+GARAGE_SCHEMA = 1        # bump (and migrate on load) if the saved format ever changes
+GARAGE_KEEP_BACKUPS = 10
 SHORT_MAKE = {"toyota": "Toyota", "honda": "Honda", "gm": "GM", "chrysler": "Chrysler",
               "ford": "Ford"}
 ENTRY_KINDS = ("repair", "maintenance", "note")
@@ -2053,6 +2055,7 @@ class Garage:
     def __init__(self, base=None):
         self.dir = base or os.path.join(config_dir(), "garage")
         self.lock = threading.RLock()
+        self.damaged = []      # car files that couldn't be read; left untouched on disk
         os.makedirs(os.path.join(self.dir, "scans"), exist_ok=True)
 
     # -- files
@@ -2081,17 +2084,22 @@ class Garage:
             raise RuntimeError("That car isn't in the garage.")
 
     def _save(self, car):
+        if (car.get("schema") or 1) > GARAGE_SCHEMA:
+            raise RuntimeError(f"{car.get('name', 'This car')} was saved by a newer version of "
+                               "OnlyScans. Update OnlyScans to change it; nothing was overwritten.")
+        car["schema"] = car.get("schema") or GARAGE_SCHEMA
         car["updated"] = _now()
         self._write(self._file(car["id"]), car)
 
     def _all(self):
-        out = []
+        out, damaged = [], []
         for n in sorted(os.listdir(self.dir)):
             if n.endswith(".json") and _ID.match(n[:-5]):
                 try:
                     out.append(self._load(n[:-5]))
                 except RuntimeError:
-                    pass
+                    damaged.append(n)      # never deleted or overwritten
+        self.damaged = damaged
         return out
 
     # -- cars
@@ -2131,8 +2139,9 @@ class Garage:
         with self.lock:
             if vin and self.find_vin(vin):
                 raise RuntimeError("A car with this VIN is already in the garage.")
-            car = {"id": secrets.token_hex(5), "name": name, "description": _clip(description, 120),
-                   "vin": vin, "year": year, "make": make, "added": _now(), "log": []}
+            car = {"id": secrets.token_hex(5), "schema": GARAGE_SCHEMA, "name": name,
+                   "description": _clip(description, 120), "vin": vin, "year": year, "make": make,
+                   "added": _now(), "log": []}
             self._save(car)
             return car
 
@@ -2252,11 +2261,15 @@ class Garage:
                         except RuntimeError:
                             pass
                 cars.append({"car": c, "scans": scans})
-            return {"format": "onlyscans-garage", "version": 1, "exported": _now(), "cars": cars}
+            return {"format": "onlyscans-garage", "version": 1, "schema": GARAGE_SCHEMA,
+                    "app_version": APP_VERSION, "exported": _now(), "cars": cars}
 
     def import_(self, data):
         if not isinstance(data, dict) or data.get("format") != "onlyscans-garage":
             raise RuntimeError("That file isn't an OnlyScans garage backup.")
+        if (data.get("schema") or 1) > GARAGE_SCHEMA:
+            raise RuntimeError("That backup was made by a newer version of OnlyScans. Update "
+                               "OnlyScans, then restore it.")
         added = merged = 0
         with self.lock:
             for item in data.get("cars") or []:
@@ -2280,6 +2293,38 @@ class Garage:
                         self._write(self._scan_file(car["id"], e["id"]), scans[e["id"]])
                 self._save(car)
         return {"added": added, "merged": merged}
+
+    # -- automatic backups (before every update)
+    def backup_dir(self):
+        d = os.path.join(os.path.dirname(self.dir), "backups")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def auto_backup(self, reason):
+        """Write the whole garage to backups/, read it back to make sure it's complete, and keep
+        the newest few. Raises if anything goes wrong, so callers can stop."""
+        with self.lock:
+            data = self.export()
+            stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+            path = os.path.join(self.backup_dir(), f"garage-{stamp}-{re.sub(r'[^A-Za-z0-9.]+', '-', reason)}.json")
+            self._write(path, data)
+            with open(path, encoding="utf-8") as f:
+                back = json.load(f)
+            want = sum(len(c["car"].get("log") or []) for c in data["cars"])
+            got = sum(len(c["car"].get("log") or []) for c in back["cars"])
+            if len(back["cars"]) != len(data["cars"]) or got != want:
+                raise RuntimeError("the backup file didn't read back complete")
+            old = sorted(n for n in os.listdir(self.backup_dir()) if n.startswith("garage-") and n.endswith(".json"))
+            for n in old[:-GARAGE_KEEP_BACKUPS]:
+                try:
+                    os.remove(os.path.join(self.backup_dir(), n))
+                except OSError:
+                    pass
+            return path
+
+    def backups(self):
+        d = self.backup_dir()
+        return {"folder": d, "files": sorted((n for n in os.listdir(d) if n.startswith("garage-")), reverse=True)}
 
     # -- for the AI mechanic
     def history_for_ai(self, cid):
@@ -2557,6 +2602,13 @@ class App:
                 if u["digest"].startswith("sha256:") and h.hexdigest() != u["digest"][7:].lower():
                     raise RuntimeError("The download didn't match GitHub's checksum. Nothing was "
                                        "changed; try again later.")
+                self.status.say("Backing up your garage ...")
+                try:
+                    self.garage.auto_backup(f"before-{u['version']}")
+                except Exception as e:
+                    raise RuntimeError(f"Couldn't back up your garage before updating ({e}), so "
+                                       "the update was stopped and nothing was changed. Use Back up "
+                                       "in the Garage, then try again.")
                 self.status.say("Installing the update ...")
                 try:
                     os.chmod(new, os.stat(exe).st_mode)   # keep it runnable (matters off Windows)
@@ -2691,7 +2743,15 @@ class App:
             self.chat_view, self.chat_cost = [], 0.0
 
     def garage_list(self):
-        return {"cars": self.garage.cars(), "active": self.car_id}
+        cars = self.garage.cars()
+        return {"cars": cars, "active": self.car_id, "damaged": self.garage.damaged,
+                "folder": self.garage.dir}
+
+    def garage_open_backups(self):
+        b = self.garage.backups()
+        if os.name == "nt":
+            os.startfile(b["folder"])     # opens it in File Explorer
+        return b
 
     def garage_save_current(self, car_id=None, name=None):
         """Save the scan on screen (and this conversation) to a new or existing garage car."""
@@ -2923,6 +2983,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/garage/scan": lambda: a.garage_open_scan(body.get("id"), body.get("entry_id")),
             "/api/garage/export": a.garage.export,
             "/api/garage/import": lambda: a.garage.import_(body.get("data")),
+            "/api/garage/backups": a.garage_open_backups,
         }
         fn = routes.get(self.path)
         if not fn:
@@ -3647,9 +3708,15 @@ function renderGarageList() {
     `<div class="tools"><button class="small" id="gAdd">+ Add a car</button></div>
      <div class="tools"><button class="small" id="gBackup">Back up</button><button class="small" id="gRestore">Restore</button>
      <input type="file" id="gFile" accept=".json,application/json" hidden></div>
-     <p class="meta">Your garage is stored only on this PC. Back it up to move it to another computer.</p>`;
+     <div class="tools"><button class="small" id="gAuto">Automatic backups</button></div>
+     <p class="meta">Your garage is stored only on this PC and carries over to new versions. A copy is also saved automatically before every update.</p>` +
+    ((garage.damaged || []).length ? `<p class="meta" style="color:var(--bad)">&#9888; ${garage.damaged.length} saved car file(s) couldn't be read. They were left untouched in ${esc(garage.folder)}. Open an issue on GitHub for help recovering them.</p>` : "");
   $("gCars").querySelectorAll(".carItem").forEach(b => b.onclick = () => { gSel = b.dataset.id; gFilter = "all"; renderGarageList(); showCar(gSel); });
   $("gAdd").onclick = () => carForm(null);
+  $("gAuto").onclick = async () => {
+    const b = await busy(() => api("/api/garage/backups", {})); if (!b) return;
+    alert(`Automatic backups (newest first): ${b.files.length ? "\n\n" + b.files.slice(0, 10).join("\n") : "none yet; one is made before each update."}\n\nFolder: ${b.folder}\n\nTo use one, click Restore and pick the file.`);
+  };
   $("gBackup").onclick = async () => { const d = await busy(() => api("/api/garage/export", {})); if (d) download(`onlyscans_garage_${stamp()}.json`, JSON.stringify(d), "application/json"); };
   $("gRestore").onclick = () => $("gFile").click();
   $("gFile").onchange = async e => {
@@ -3934,6 +4001,7 @@ The **Garage** keeps a log book for each of your cars: every scan, every trouble
 - **Old scans:** click **Open this scan** in the log book to bring a past scan back up. You can also ask the troubleshooting assistant about it.
 - **Rename / edit** changes the car's name and description, such as "2010 Toyota RAV4 4WD". You can also add a car by hand to keep a log for it before you scan it.
 - **Privacy:** the garage is stored only on this PC, in OnlyScans' settings folder. **Back up** saves everything to one file; **Restore** loads it on another PC, or merges it back.
+- **Updates never touch it.** Your cars, conversations and repairs carry over to every new version. As an extra safety net, a complete copy is saved automatically before each update; **Automatic backups** shows them, and **Restore** loads one.
 
 ## Updates
 

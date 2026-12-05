@@ -141,6 +141,7 @@ The **Garage** keeps a log book for each of your cars: every scan, every trouble
 - **Old scans:** click **Open this scan** in the log book to bring a past scan back up. You can also ask the troubleshooting assistant about it.
 - **Rename / edit** changes the car's name and description, such as "2010 Toyota RAV4 4WD". You can also add a car by hand to keep a log for it before you scan it.
 - **Privacy:** the garage is stored only on this PC, in OnlyScans' settings folder. **Back up** saves everything to one file; **Restore** loads it on another PC, or merges it back.
+- **Updates never touch it.** Your cars, conversations and repairs carry over to every new version. As an extra safety net, a complete copy is saved automatically before each update; **Automatic backups** shows them, and **Restore** loads one.
 
 ## Updates
 

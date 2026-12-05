@@ -67,6 +67,37 @@ g2 = O.Garage(tempfile.mkdtemp())
 check(g2.import_(backup) == {"added": 1, "merged": 0} and len(g2.get(car["id"])["log"]) == 4, "restore into an empty garage")
 check(g.import_(backup) == {"added": 0, "merged": 1} and len(g.get(car["id"])["log"]) == 4, "restore merges the deleted scan back")
 check(g2.scan_report(car["id"], s2)["vin"] == VIN, "restored scans reopen")
+# automatic backups before updates
+paths = []
+for i in range(12):
+    paths.append(g.auto_backup(f"before-9.9.{i}"))
+    if i == 0:
+        b0 = json.load(open(paths[0]))
+        check(len(b0["cars"]) == 1 and len(b0["cars"][0]["scans"]) == 2 and b0["schema"] == O.GARAGE_SCHEMA, "automatic backup is complete")
+names = sorted(os.listdir(g.backup_dir()))
+check(len(names) <= O.GARAGE_KEEP_BACKUPS and os.path.basename(paths[-1]) in names, "only the newest backups are kept")
+
+# a car saved by a newer version is never overwritten
+newer = g.create("Future car")
+raw = json.load(open(g._file(newer["id"]))); raw["schema"] = O.GARAGE_SCHEMA + 1; raw["future_field"] = 1
+json.dump(raw, open(g._file(newer["id"]), "w"))
+try:
+    g.save_entry(newer["id"], {"type": "note", "title": "x"})
+    check(False, "newer-format car protected")
+except RuntimeError:
+    check(json.load(open(g._file(newer["id"])))["future_field"] == 1, "newer-format car is not overwritten")
+try:
+    g.import_(dict(backup, schema=O.GARAGE_SCHEMA + 1))
+    check(False, "newer-format backup refused")
+except RuntimeError:
+    check(True, "newer-format backup refused")
+
+# an unreadable car file is reported and left exactly as it was
+bad = os.path.join(g.dir, "abcdef123456.json"); open(bad, "w").write("{not json")
+cars = g.cars()
+check("abcdef123456.json" in g.damaged and open(bad).read() == "{not json", "unreadable file reported and left untouched")
+os.remove(bad); os.remove(g._file(newer["id"]))
+
 g.delete_car(car["id"])
 check(g.cars() == [] and os.listdir(os.path.join(g.dir, "scans")) == [], "deleting a car removes everything")
 print("GARAGE OK")

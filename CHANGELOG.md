@@ -2,6 +2,8 @@
 
 ## v1.3.1 - 2026-12-05
 
+- **Your garage is protected during updates.** It already lived outside the app, so updates never touched it. Now a complete copy is also saved before every update, and if that backup can't be made, the update stops without changing anything. The newest 10 backups are kept: open **Garage → Automatic backups** to see them, and use **Restore** to load one.
+- A car saved by a newer version of OnlyScans is never overwritten by an older one. Unreadable garage files are left untouched and reported instead of being skipped.
 - **New versions announce themselves with a pop-up** when OnlyScans starts, showing what's new, with **Update now** and **Later**. It waits until you're not in the middle of a scan, an answer or the guide. **Later** keeps the green bar at the top as a reminder.
 
 ## v1.3.0 - 2026-12-05
