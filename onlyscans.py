@@ -2522,7 +2522,8 @@ class App:
                            "url": asset.get("browser_download_url"), "size": asset.get("size"),
                            "digest": asset.get("digest") or "", "page": rel.get("html_url"),
                            "notes": (rel.get("body") or "")[:6000],
-                           "can_install": bool(os.environ.get("ONLYSCANS_EXE_PATH"))}
+                           "can_install": bool(os.environ.get("ONLYSCANS_EXE_PATH")),
+                           "current": APP_VERSION}
         return self.update
 
     def install_update(self):
@@ -3160,6 +3161,8 @@ pre code { background:none; padding:0; }
 #modal { position:fixed; inset:0; background:rgba(20,30,40,.45); display:none; align-items:flex-start; justify-content:center; z-index:10; padding:3vh 1rem; }
 #modal.on { display:flex; }
 #modal .sheet { background:#fff; border-radius:10px; max-width:980px; width:100%; max-height:94vh; overflow-y:auto; padding:1.3rem 1.6rem; position:relative; }
+.updpop .notes { max-height:45vh; overflow-y:auto; border:1px solid var(--line); border-radius:8px; padding:.3rem 1rem; background:var(--soft); margin:.8rem 0 1rem; }
+.updpop .btns { display:flex; gap:.5rem; }
 #modal .x { position:sticky; float:right; top:0; font-size:1.3rem; line-height:1; padding:.2rem .55rem; }
 .guide h1 { font-size:1.5rem; margin-top:0; } .guide h2 { font-size:1.2rem; margin-top:1.5rem; border-bottom:1px solid var(--line); padding-bottom:.25rem; }
 .guide h3 { font-size:1.02rem; margin-top:1rem; } .guide li { margin:.2rem 0; }
@@ -3538,24 +3541,38 @@ async function ask(q) {
 }
 
 // ---------- updates ----------
-let update = null;
+let update = null, started = false;   // started: the first-launch guide has had its turn
 function showUpdate(u) {
   update = u;
   if (!u) return;
   $("updVer").textContent = "OnlyScans " + u.version;
   $("updBtn").textContent = u.can_install ? "Update now" : "Download";
   $("upd").classList.add("on");
+  promptUpdate();
+}
+function promptUpdate() {   // a pop-up once per launch, when nothing else is going on
+  if (!update || update.prompted) return;
+  if (!started || $("modal").classList.contains("on") || inflight || waiting) return setTimeout(promptUpdate, 1500);
+  update.prompted = true;
+  const cur = update.current ? "v" + update.current : "an older version";
+  openModal(`<div class="updpop"><h2>&#11014;&#65039; OnlyScans ${esc(update.version)} is available</h2>
+    <p>You're running ${esc(cur)}. ${update.can_install ? "Updating takes about a minute: it downloads the new version, checks it, then restarts and opens in a new browser tab. Your settings and garage carry over." : "Download the new version to get the changes."}</p>
+    <div class="notes">${md(update.notes || "See the release page for what's new.")}</div>
+    <div class="btns"><button class="primary" id="updNow">${update.can_install ? "Update now" : "Download"}</button><button id="updSkip">Later</button></div></div>`);
+  $("updNow").onclick = () => { closeModal(); installUpdate(false); };
+  $("updSkip").onclick = closeModal;
 }
 $("updLater").onclick = () => $("upd").classList.remove("on");
 $("updNotes").onclick = e => { e.preventDefault(); if (update) openModal(`<h2>What's new in ${esc(update.version)}</h2>${md(update.notes || "See the release page.")}<p><a href="${esc(update.page)}" target="_blank" rel="noopener">Release page</a></p>`); };
-$("updBtn").onclick = async () => {
+async function installUpdate(ask) {
   if (!update) return;
   if (!update.can_install) { window.open(update.url, "_blank"); return; }
   if (inflight || waiting) return alert("Wait for the current scan or troubleshooting answer to finish first.");
-  if (!confirm(`Update to OnlyScans ${update.version}?\n\nIt downloads the new version (about 10 MB), then restarts and opens in a new browser tab.`)) return;
+  if (ask && !confirm(`Update to OnlyScans ${update.version}?\n\nIt downloads the new version (about 10 MB), then restarts and opens in a new browser tab.`)) return;
   const r = await busy(() => api("/api/update/install", {}));
   if (r) openModal(`<h2>Updating to ${esc(r.version)}</h2><p>OnlyScans is restarting with the new version. It will open in a new browser tab in a few seconds, and you can close this one.</p>`);
-};
+}
+$("updBtn").onclick = () => installUpdate(true);
 function pollUpdate(tries) {   // the check runs in the background right after launch
   api("/api/update").then(u => { if (u) showUpdate(u); else if (tries > 0) setTimeout(() => pollUpdate(tries - 1), 3000); }).catch(() => {});
 }
@@ -3767,7 +3784,7 @@ api("/api/config").then(cfg => {
   showKey(cfg);
   $("ver").textContent = cfg.version === "dev" ? "dev build" : "v" + cfg.version;
   if (!cfg.guide_seen) { $("guideBtn").click(); api("/api/guide_seen", {}); }
-}).catch(() => {});
+}).catch(() => {}).finally(() => { started = true; });
 </script>
 </body>
 </html>

@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.3.1 - 2026-12-05
+
+- **New versions announce themselves with a pop-up** when OnlyScans starts, showing what's new, with **Update now** and **Later**. It waits until you're not in the middle of a scan, an answer or the guide. **Later** keeps the green bar at the top as a reminder.
+
 ## v1.3.0 - 2026-12-05
 
 - **Garage:** save your cars under names you recognise (like "Kathy's car"), each with a log book:
