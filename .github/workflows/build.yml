@@ -29,6 +29,9 @@ jobs:
       - name: Check the app parses
         run: python -m py_compile onlyscans.py
 
+      - name: Garage test (saved cars and log books)
+        run: python tests/garage_test.py
+
       - name: Build the payload (Windows Python + pyserial + onlyscans.py)
         env:
           # releases get their tag (e.g. v1.2.0) stamped in, which drives the update check

@@ -54,10 +54,15 @@ Nothing else needs to be installed, apart from the USB driver for your adapter.
 
 **Safety:** everything OnlyScans sends to the vehicle is a read-only request, except **Clear codes**, which always asks you to confirm first. The AI mechanic's tools are read-only and can never clear codes or command anything.
 
+## Garage
+
+Save each car under a name you'll recognise, like "Kathy's car". Each one gets a log book of scans (filed automatically by VIN), AI conversations, and the repairs and maintenance you record, with mileage, cost, parts and the codes they fixed. The AI mechanic reads the log book, so it knows what's already been replaced and which codes keep coming back. Old scans can be reopened from the log book.
+
 ## AI mechanic and privacy
 
 - Your API key is only sent to `api.anthropic.com`. If you tick **Remember**, it's saved as plain text in `%APPDATA%\OnlyScans\config.json` on your own PC.
-- When you ask the AI a question, your scan data goes to Anthropic, including the VIN.
+- When you ask the AI a question, your scan data goes to Anthropic, including the VIN, along with that car's garage log book if it's saved in your garage.
+- The **Garage** (saved cars, scans, conversations and repairs) is stored only on your PC, in `%APPDATA%\OnlyScans\garage`. **Back up** in the Garage window saves it all to one file.
 - Nothing else leaves your computer. Scanning works with no internet connection.
 - The interface only listens on `127.0.0.1`, and every request needs a token that changes each launch, so other websites can't send it commands.
 

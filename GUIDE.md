@@ -129,6 +129,19 @@ The panel on the right is an AI mechanic that uses Claude (`claude-sonnet-5-5`, 
 - **Full report (JSON):** everything from the scan, including live data and the raw log. Save this before you clear anything.
 - **Clear codes:** fix the cause first. Clearing erases the codes and freeze frame and resets the readiness monitors. If the fault is still there, the light comes back. Permanent codes don't clear this way.
 
+## 6. Garage
+
+The **Garage** keeps a log book for each of your cars: every scan, every AI conversation, and the repairs and maintenance you record.
+
+- **Save a car:** after a scan, the bar above the results says the car isn't in your garage yet. Give it a name you'll recognise, like *Kathy's car*, and click **Save to garage**. The scan, and any conversation you've already had about it, go into its log book.
+- **After that it's automatic.** OnlyScans recognises the car by its VIN. Every new scan of it, and every question you ask the AI mechanic about it, is saved to its log book.
+- **Cars without a VIN** (many before about 2002): the bar asks which car it is. Pick it from the list and click **Save to garage**.
+- **Log repairs and maintenance:** open **Garage**, pick the car and click **+ Add repair or note**. Record the date, what was done, mileage, cost, parts, notes, and which codes it was meant to fix. You can edit or delete entries later.
+- **The AI mechanic reads the log book.** It knows what's been replaced, which codes keep coming back and what you discussed before, so it can say things like "P0171 came back after the O2 sensor you replaced in March."
+- **Old scans:** click **Open this scan** in the log book to bring a past scan back up. You can also ask the AI about it.
+- **Rename / edit** changes the car's name and description, such as "2010 Toyota RAV4 4WD". You can also add a car by hand to keep a log for it before you scan it.
+- **Privacy:** the garage is stored only on this PC, in OnlyScans' settings folder. **Back up** saves everything to one file; **Restore** loads it on another PC, or merges it back.
+
 ## Updates
 
 When a new version is released, OnlyScans shows a green bar at the top: **OnlyScans x.y.z is available**.

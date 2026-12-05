@@ -79,7 +79,7 @@ footer { border-top:1px solid var(--line); padding:1.8rem 0 2.4rem; color:var(--
   <p class="lead">Plug in an OBD adapter, double-click, and read every code your car will give up: engine, ABS, airbag and body modules, plus live sensor data and the car's own self-tests. Then ask the AI mechanic what to check first.</p>
   <a class="cta" id="dl" href="https://github.com/rfitting/OnlyScans/releases/latest/download/OnlyScans.exe">&#11015; Download for Windows</a>
   <a class="ghost" href="https://github.com/rfitting/OnlyScans">View on GitHub</a>
-  <div class="cta-sub" id="dlsub">Latest version · Windows 10/11 · about 10 MB · free and open source</div>
+  <div class="cta-sub" id="dlsub">Latest version · Windows 10/11 · about 10 MB · updates itself · free and open source</div>
   <div class="shot"><img src="screenshot.png" alt="OnlyScans showing codes from a 2010 Toyota RAV4, with tabs for modules, live data, freeze frame and monitor tests, and the AI mechanic panel" width="1440" height="860"></div>
   <div class="caption">An example scan (simulated data).</div>
 </div></header>
@@ -91,7 +91,7 @@ footer { border-top:1px solid var(--line); padding:1.8rem 0 2.4rem; color:var(--
     <div class="card"><div class="icon">&#128200;</div><h3>Live data and self-tests</h3><p>Every sensor the engine computer supports, the full freeze frame, readiness monitors, and Mode 06 test results with pass/FAIL and per-cylinder misfire counts.</p></div>
     <div class="card"><div class="icon">&#129520;</div><h3>AI mechanic</h3><p>Claude reads the whole scan and walks you through likely causes and tests in order. It can watch live data while you talk to it. It only reads: it never clears codes or commands anything.</p></div>
     <div class="card"><div class="icon">&#128295;</div><h3>Works with dealer tools</h3><p>Use a cheap vLinker/ELM327 adapter, or a J2534 tool such as the Mongoose-Plus, Ford VCM II, VCM 3 or VCMM, or Honda GNA600.</p></div>
-    <div class="card"><div class="icon">&#11014;&#65039;</div><h3>Keeps itself up to date</h3><p>On launch it checks for a new version and updates itself with one click, after checking the download against GitHub's checksum.</p></div>
+    <div class="card"><div class="icon">&#128663;</div><h3>Garage and log book</h3><p>Save each car under a name you'll recognise, like "Kathy's car". Its scans, AI conversations and the repairs you record build up a history, and the AI mechanic reads it.</p></div>
     <div class="card"><div class="icon">&#128274;</div><h3>Private and offline</h3><p>Scanning needs no internet or account. Your data stays on your PC unless you ask the AI, which uses your own Anthropic API key.</p></div>
   </div>
 </div></section>
@@ -163,7 +163,7 @@ fetch("https://api.github.com/repos/rfitting/OnlyScans/releases/latest")
     const mb = exe ? (exe.size / 1e6).toFixed(0) + " MB" : "about 10 MB";
     const date = rel.published_at ? new Date(rel.published_at).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : "";
     document.getElementById("dl").innerHTML = "&#11015; Download OnlyScans " + rel.tag_name.replace(/^v/, "v");
-    document.getElementById("dlsub").textContent = "Released " + date + " · Windows 10/11 · " + mb + " · free and open source";
+    document.getElementById("dlsub").textContent = "Released " + date + " · Windows 10/11 · " + mb + " · updates itself · free and open source";
   })
   .catch(() => {});
 </script>

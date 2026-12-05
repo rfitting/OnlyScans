@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.3.0 - 2026-12-05
+
+- **Garage:** save your cars under names you recognise (like "Kathy's car"), each with a log book:
+  - **Scans** file themselves automatically: OnlyScans recognises the car by its VIN. Cars without a VIN ask which car it is.
+  - **AI conversations** about the car are saved too.
+  - **Repairs, maintenance and notes** you record, with date, mileage, cost, parts and the codes they were meant to fix. You can edit or delete them.
+  - **Open any old scan** again from the log book.
+- The AI mechanic now reads the car's log book, so it knows about past repairs, recurring codes and earlier conversations.
+- Back up the garage to one file and restore it on another PC. It's stored only on your computer.
+
 ## v1.2.1 - 2026-11-29
 
 - New app icon (a car): shows on OnlyScans.exe, shortcuts, the taskbar and the browser tab. The website has it too.

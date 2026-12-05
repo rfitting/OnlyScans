@@ -2019,6 +2019,290 @@ class AdapterSession:
         return self.sc
 
 
+# ---- garage: saved cars and their log books --------------------------------------
+# Stored on this PC in the settings folder:
+#   garage/<car id>.json                 the car (name, VIN, ...) and its log book
+#   garage/scans/<car id>_<entry>.json   the full report of each saved scan
+
+SHORT_MAKE = {"toyota": "Toyota", "honda": "Honda", "gm": "GM", "chrysler": "Chrysler",
+              "ford": "Ford"}
+ENTRY_KINDS = ("repair", "maintenance", "note")
+_ID = re.compile(r"^[a-z0-9]{6,32}$")
+
+
+def _now():
+    return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+def _clip(s, n):
+    return str(s or "").strip()[:n]
+
+
+def scan_summary(r):
+    """The part of a scan report shown in the log book (the full report is stored separately)."""
+    odo = next((p.get("display") for p in r.get("live_snapshot") or []
+                if p.get("name") == "Odometer"), None)
+    return {"codes": [{k: c.get(k) for k in ("code", "type", "module", "description", "status")}
+                      for c in r.get("codes") or []],
+            "mil_on": any(m.get("mil_on") for m in r.get("mil") or []),
+            "failed_tests": sum(1 for t in r.get("monitor_tests") or [] if t.get("result") == "FAIL"),
+            "odometer": odo, "protocol": r.get("protocol"), "cleared": bool(r.get("cleared"))}
+
+
+class Garage:
+    def __init__(self, base=None):
+        self.dir = base or os.path.join(config_dir(), "garage")
+        self.lock = threading.RLock()
+        os.makedirs(os.path.join(self.dir, "scans"), exist_ok=True)
+
+    # -- files
+    def _file(self, cid):
+        if not _ID.match(str(cid or "")):
+            raise RuntimeError("That car isn't in the garage.")
+        return os.path.join(self.dir, f"{cid}.json")
+
+    def _scan_file(self, cid, eid):
+        if not (_ID.match(str(cid or "")) and _ID.match(str(eid or ""))):
+            raise RuntimeError("That scan isn't in the garage.")
+        return os.path.join(self.dir, "scans", f"{cid}_{eid}.json")
+
+    @staticmethod
+    def _write(path, data):
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1, default=str)
+        os.replace(tmp, path)     # all-or-nothing, so a crash can't leave half a file
+
+    def _load(self, cid):
+        try:
+            with open(self._file(cid), encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            raise RuntimeError("That car isn't in the garage.")
+
+    def _save(self, car):
+        car["updated"] = _now()
+        self._write(self._file(car["id"]), car)
+
+    def _all(self):
+        out = []
+        for n in sorted(os.listdir(self.dir)):
+            if n.endswith(".json") and _ID.match(n[:-5]):
+                try:
+                    out.append(self._load(n[:-5]))
+                except RuntimeError:
+                    pass
+        return out
+
+    # -- cars
+    @staticmethod
+    def summary(car):
+        log = car.get("log") or []
+        counts = {k: sum(1 for e in log if e["type"] == k) for k in ("scan", "chat")}
+        counts["repair"] = sum(1 for e in log if e["type"] in ENTRY_KINDS)
+        last_scan = max((e for e in log if e["type"] == "scan"), key=lambda e: e["at"], default=None)
+        out = {k: car.get(k) for k in ("id", "name", "description", "vin", "year", "make", "added")}
+        out.update(counts=counts, last=max((e["at"] for e in log), default=car.get("added")),
+                   last_codes=len(last_scan["summary"]["codes"]) if last_scan else None)
+        return out
+
+    def cars(self):
+        with self.lock:
+            return sorted((self.summary(c) for c in self._all()), key=lambda s: s["last"] or "", reverse=True)
+
+    def get(self, cid):
+        with self.lock:
+            car = self._load(cid)
+            car["log"] = sorted(car.get("log") or [], key=lambda e: (e["at"], e.get("created", "")), reverse=True)
+            return car
+
+    def find_vin(self, vin):
+        vin = (vin or "").strip().upper()
+        if len(vin) != 17:
+            return None
+        with self.lock:
+            return next((c["id"] for c in self._all() if (c.get("vin") or "").upper() == vin), None)
+
+    def create(self, name, description="", vin=None, year=None, make=None):
+        name = _clip(name, 60)
+        if not name:
+            raise RuntimeError("Give the car a name, like \"Kathy's car\".")
+        vin = (vin or "").strip().upper() or None
+        with self.lock:
+            if vin and self.find_vin(vin):
+                raise RuntimeError("A car with this VIN is already in the garage.")
+            car = {"id": secrets.token_hex(5), "name": name, "description": _clip(description, 120),
+                   "vin": vin, "year": year, "make": make, "added": _now(), "log": []}
+            self._save(car)
+            return car
+
+    def update_car(self, cid, name, description):
+        name = _clip(name, 60)
+        if not name:
+            raise RuntimeError("The car needs a name.")
+        with self.lock:
+            car = self._load(cid)
+            car["name"], car["description"] = name, _clip(description, 120)
+            self._save(car)
+            return self.summary(car)
+
+    def delete_car(self, cid):
+        with self.lock:
+            car = self._load(cid)
+            for e in car.get("log") or []:
+                if e["type"] == "scan":
+                    try:
+                        os.remove(self._scan_file(cid, e["id"]))
+                    except OSError:
+                        pass
+            os.remove(self._file(cid))
+        return {"ok": True}
+
+    # -- log book
+    def add_scan(self, cid, report):
+        with self.lock:
+            car = self._load(cid)
+            eid = secrets.token_hex(5)
+            self._write(self._scan_file(cid, eid), report)
+            car["log"].append({"id": eid, "type": "scan", "at": report.get("scanned_at") or _now(),
+                               "created": _now(), "summary": scan_summary(report)})
+            if not car.get("vin") and report.get("vin"):
+                car["vin"] = report["vin"].upper()
+            v = report.get("vehicle") or {}
+            car["year"] = car.get("year") or v.get("year")
+            if not car.get("make") and v.get("make") not in (None, "other"):
+                car["make"] = v.get("make")
+            self._save(car)
+            return eid
+
+    def scan_report(self, cid, eid):
+        try:
+            with open(self._scan_file(cid, eid), encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            raise RuntimeError("That scan's full report is missing.")
+
+    def save_chat(self, cid, eid, transcript, cost):
+        """Create or update the log entry for one AI conversation. Returns its id."""
+        msgs = [{k: m.get(k) for k in ("role", "text", "steps", "cost") if m.get(k) is not None}
+                for m in transcript if m.get("role") in ("user", "ai")]
+        if not msgs:
+            return eid
+        first = next((m["text"] for m in msgs if m["role"] == "user"), "Conversation")
+        with self.lock:
+            car = self._load(cid)
+            e = next((x for x in car["log"] if x["id"] == eid and x["type"] == "chat"), None)
+            if e is None:
+                e = {"id": secrets.token_hex(5), "type": "chat", "at": _now(), "created": _now()}
+                car["log"].append(e)
+            e.update(title=_clip(first, 90), messages=msgs, cost=round(cost, 4), updated=_now())
+            self._save(car)
+            return e["id"]
+
+    def save_entry(self, cid, entry):
+        """Add or edit a repair, maintenance or note entry written by the user."""
+        kind = entry.get("type")
+        if kind not in ENTRY_KINDS:
+            raise RuntimeError("Unknown log entry type.")
+        title = _clip(entry.get("title"), 120)
+        if not title:
+            raise RuntimeError("Give the entry a title, like \"Replaced upstream O2 sensor\".")
+        date = _clip(entry.get("at"), 10)
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+            date = _now()[:10]
+        fields = {"type": kind, "at": date, "title": title, "notes": _clip(entry.get("notes"), 4000),
+                  "mileage": _clip(entry.get("mileage"), 20), "cost": _clip(entry.get("cost"), 20),
+                  "parts": _clip(entry.get("parts"), 400),
+                  "codes": [_clip(c, 12) for c in (entry.get("codes") or [])][:30], "updated": _now()}
+        with self.lock:
+            car = self._load(cid)
+            e = next((x for x in car["log"] if x["id"] == entry.get("id") and x["type"] in ENTRY_KINDS), None)
+            if e is None:
+                e = {"id": secrets.token_hex(5), "created": _now()}
+                car["log"].append(e)
+            e.update(fields)
+            self._save(car)
+            return e
+
+    def delete_entry(self, cid, eid):
+        with self.lock:
+            car = self._load(cid)
+            e = next((x for x in car["log"] if x["id"] == eid), None)
+            if not e:
+                raise RuntimeError("That log entry is gone already.")
+            car["log"].remove(e)
+            if e["type"] == "scan":
+                try:
+                    os.remove(self._scan_file(cid, eid))
+                except OSError:
+                    pass
+            self._save(car)
+        return {"ok": True}
+
+    # -- backup
+    def export(self):
+        with self.lock:
+            cars = []
+            for c in self._all():
+                scans = {}
+                for e in c.get("log") or []:
+                    if e["type"] == "scan":
+                        try:
+                            scans[e["id"]] = self.scan_report(c["id"], e["id"])
+                        except RuntimeError:
+                            pass
+                cars.append({"car": c, "scans": scans})
+            return {"format": "onlyscans-garage", "version": 1, "exported": _now(), "cars": cars}
+
+    def import_(self, data):
+        if not isinstance(data, dict) or data.get("format") != "onlyscans-garage":
+            raise RuntimeError("That file isn't an OnlyScans garage backup.")
+        added = merged = 0
+        with self.lock:
+            for item in data.get("cars") or []:
+                c, scans = item.get("car") or {}, item.get("scans") or {}
+                if not _ID.match(str(c.get("id", ""))) or not c.get("name"):
+                    continue
+                log = [e for e in c.get("log") or [] if _ID.match(str(e.get("id", "")))
+                       and e.get("type") in ("scan", "chat") + ENTRY_KINDS]
+                try:
+                    car = self._load(c["id"])
+                    have = {e["id"] for e in car["log"]}
+                    new = [e for e in log if e["id"] not in have]
+                    car["log"] += new
+                    merged += 1
+                except RuntimeError:
+                    car = {k: c.get(k) for k in ("id", "name", "description", "vin", "year", "make", "added")}
+                    car["log"], new = log, log
+                    added += 1
+                for e in new:
+                    if e["type"] == "scan" and e["id"] in scans:
+                        self._write(self._scan_file(car["id"], e["id"]), scans[e["id"]])
+                self._save(car)
+        return {"added": added, "merged": merged}
+
+    # -- for the AI mechanic
+    def history_for_ai(self, cid):
+        try:
+            car = self.get(cid)
+        except RuntimeError:
+            return ""
+        log = car["log"]
+        repairs = [{k: e.get(k) for k in ("type", "at", "title", "mileage", "parts", "codes", "notes") if e.get(k)}
+                   for e in log if e["type"] in ENTRY_KINDS][:40]
+        scans = [{"at": e["at"], "codes": [c["code"] for c in e["summary"]["codes"]],
+                  "mil_on": e["summary"]["mil_on"], "odometer": e["summary"].get("odometer"),
+                  "codes_cleared": e["summary"].get("cleared")}
+                 for e in log if e["type"] == "scan"][:20]
+        chats = [{"at": e["at"], "first_question": e.get("title"),
+                  "last_answer": next((m["text"][:600] for m in reversed(e.get("messages") or [])
+                                       if m["role"] == "ai"), "")}
+                 for e in log if e["type"] == "chat"][:8]
+        h = {"name": car["name"], "description": car.get("description"), "vin": car.get("vin"),
+             "repairs_and_notes": repairs, "past_scans": scans, "past_conversations": chats}
+        return "Garage log book for this car (newest first, JSON):\n" + json.dumps(h, separators=(",", ":"), default=str)
+
+
 # ---- AI mechanic -----------------------------------------------------------
 
 AI_SYSTEM = """You are the AI mechanic inside OnlyScans, an OBD-II scan app used by a hands-on DIY
@@ -2036,6 +2320,12 @@ It contains:
   an SAE unit/scaling id. Misfire rows are misfire counts per cylinder.
 - readiness, ecu_info (calibration IDs, useful for TSB/reflash checks), supported_pids, notes
   from the app, and the raw adapter log.
+
+If the user has saved this vehicle in their garage, its log book follows the scan data: the name
+they call it, repairs and maintenance they logged (with dates, mileage, parts and the codes they
+fixed), earlier scans (dates and codes) and earlier conversations. Use it: notice codes that keep
+coming back, repairs that didn't fix the problem, parts recently replaced, and what you already
+discussed. Call the car by its name. Dates in the log are when it happened, not today.
 
 Tools (all read-only; you can never clear codes or command anything on the vehicle):
 - read_live_data samples sensors from the vehicle right now. Use it to confirm a diagnosis: O2
@@ -2100,6 +2390,7 @@ def ai_context(report):
         return ("No scan has been run yet. Answer general questions, and suggest running a scan "
                 "(or use run_scan) for vehicle-specific advice.")
     r = dict(report)
+    r.pop("garage", None)
     log = [e for e in r.get("raw_log", [])
            if not (e["tx"].upper().startswith("AT") and e["rx"] in ("OK", ""))
            and e["rx"] not in ("NO DATA", "?")]
@@ -2191,6 +2482,9 @@ class App:
         self.last_settings = None
         self.chat_hist = []
         self.chat_lock = threading.Lock()
+        self.garage = Garage()
+        self.car_id = None          # garage car the current scan / conversation belongs to
+        self.chat_view, self.chat_entry, self.chat_cost = [], None, 0.0
         cfg = load_config()
         self.api_key = cfg.get("api_key") or os.environ.get("ANTHROPIC_API_KEY", "")
         self.key_source = ("saved" if cfg.get("api_key") else
@@ -2357,9 +2651,87 @@ class App:
             except Exception as e:
                 self.session.close()
                 raise RuntimeError(f"Lost contact with the adapter: {e}")
+        if args.clear:
+            report["cleared"] = True
+        report["garage"] = self.file_scan(report)
         self.report = report
         self.last_settings = {k: v for k, v in s.items() if k != "clear"}
         return report
+
+    # -- garage
+    def file_scan(self, report):
+        """Put a new scan in its car's log book when the car is in the garage (matched by VIN)."""
+        cid = self.garage.find_vin(report.get("vin"))
+        if cid:
+            if cid != self.car_id:
+                self._switch_car(cid)
+            eid = self.garage.add_scan(cid, report)
+            return {"car": self.garage.summary(self.garage.get(cid)), "entry": eid, "auto": True}
+        # Not a car we can recognise: stop filing into the previous car until the user says
+        # which one it is. Without a VIN, suggest the last car that also had none.
+        prev = self.car_id
+        self._switch_car(None)
+        suggest_car = None
+        if prev and not report.get("vin"):
+            try:
+                suggest_car = prev if not self.garage.get(prev).get("vin") else None
+            except RuntimeError:
+                pass
+        v = report.get("vehicle") or {}
+        default = " ".join(str(x) for x in (v.get("year"), SHORT_MAKE.get(v.get("make"), "")) if x) or "My car"
+        return {"car": None, "suggest": default, "has_vin": bool(report.get("vin")),
+                "suggest_car": suggest_car}
+
+    def _switch_car(self, cid):
+        if cid != self.car_id:
+            self.car_id = cid
+            self.chat_entry = None     # the next answer starts a new conversation entry
+            self.chat_view, self.chat_cost = [], 0.0
+
+    def garage_list(self):
+        return {"cars": self.garage.cars(), "active": self.car_id}
+
+    def garage_save_current(self, car_id=None, name=None):
+        """Save the scan on screen (and this conversation) to a new or existing garage car."""
+        r = self.report
+        if not r or r.get("garage", {}).get("entry"):
+            raise RuntimeError("Run a scan first; this one is already in the garage.")
+        if car_id:
+            self.garage.get(car_id)
+        else:
+            v = r.get("vehicle") or {}
+            car_id = self.garage.create(name, "", r.get("vin"), v.get("year"),
+                                        None if v.get("make") == "other" else v.get("make"))["id"]
+        view, cost = self.chat_view, self.chat_cost
+        self.car_id = car_id
+        eid = self.garage.add_scan(car_id, r)
+        if view:   # keep the conversation that was already going about this scan
+            self.chat_entry = self.garage.save_chat(car_id, None, view, cost)
+        r["garage"] = {"car": self.garage.summary(self.garage.get(car_id)), "entry": eid, "auto": False}
+        return r["garage"]
+
+    def garage_open_scan(self, car_id, entry_id):
+        rep = self.garage.scan_report(car_id, entry_id)
+        rep["garage"] = {"car": self.garage.summary(self.garage.get(car_id)), "entry": entry_id,
+                         "saved_view": True}
+        self._switch_car(car_id)
+        self.report = rep
+        return rep
+
+    def garage_select(self, car_id):
+        if car_id:
+            self.garage.get(car_id)
+        self._switch_car(car_id or None)
+        return self.garage_list()
+
+    def garage_delete_car(self, car_id):
+        self.garage.delete_car(car_id)
+        if self.car_id == car_id:
+            self._switch_car(None)
+        if self.report and (self.report.get("garage") or {}).get("car", {}) and \
+                self.report["garage"]["car"]["id"] == car_id:
+            self.report["garage"] = {"car": None, "suggest": "My car", "has_vin": bool(self.report.get("vin"))}
+        return self.garage_list()
 
     def live(self, port, pids=None, seconds=0.0):
         if not port:
@@ -2420,6 +2792,8 @@ class App:
             # through the tool result, and the prompt must not change while thinking blocks
             # from this question are still being sent back.
             system_text = AI_SYSTEM + "\n\n" + ai_context(self.report)
+            if self.car_id:
+                system_text += "\n\n" + self.garage.history_for_ai(self.car_id)
             steps, cost, rescanned = [], 0.0, False
             try:
                 for _ in range(AI_STEPS):
@@ -2430,8 +2804,19 @@ class App:
                     msgs.append({"role": "assistant", "content": content})
                     if out.get("stop_reason") != "tool_use":
                         self.chat_hist = msgs
-                        return {"text": answer_text(content, out.get("stop_reason")),
-                                "steps": steps, "cost": cost,
+                        text = answer_text(content, out.get("stop_reason"))
+                        self.chat_view += [{"role": "user", "text": question},
+                                           {"role": "ai", "text": text, "steps": steps, "cost": cost}]
+                        self.chat_cost += cost
+                        saved = None
+                        if self.car_id:
+                            try:
+                                self.chat_entry = self.garage.save_chat(
+                                    self.car_id, self.chat_entry, self.chat_view, self.chat_cost)
+                                saved = self.garage.get(self.car_id)["name"]
+                            except Exception as e:
+                                print("Couldn't save the conversation to the garage:", e)
+                        return {"text": text, "steps": steps, "cost": cost, "saved_to": saved,
                                 "report": self.report if rescanned else None}
                     results = []
                     for b in content:
@@ -2452,6 +2837,7 @@ class App:
     def chat_reset(self):
         with self.chat_lock:
             self.chat_hist = []
+            self.chat_view, self.chat_entry, self.chat_cost = [], None, 0.0
         return {"ok": True}
 
 
@@ -2494,7 +2880,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(403, {"error": "forbidden"})
         routes = {"/api/ports": self.app.ports, "/api/status": self.app.status.get,
                   "/api/config": self.app.config, "/api/report": lambda: self.app.report,
-                  "/api/update": lambda: self.app.update}
+                  "/api/update": lambda: self.app.update,
+                  "/api/garage": self.app.garage_list}
         fn = routes.get(self.path)
         if not fn:
             return self._send(404, {"error": "not found"})
@@ -2521,6 +2908,19 @@ class Handler(BaseHTTPRequestHandler):
             "/api/chat": lambda: a.chat(body.get("question"), body.get("settings") or {}),
             "/api/chat/reset": a.chat_reset,
             "/api/update/install": a.install_update,
+            "/api/garage/car": lambda: a.garage.get(body.get("id")),
+            "/api/garage/select": lambda: a.garage_select(body.get("id")),
+            "/api/garage/save_current": lambda: a.garage_save_current(body.get("id"), body.get("name")),
+            "/api/garage/add": lambda: a.garage.summary(a.garage.create(
+                body.get("name"), body.get("description"), body.get("vin"))),
+            "/api/garage/update": lambda: a.garage.update_car(body.get("id"), body.get("name"),
+                                                              body.get("description")),
+            "/api/garage/delete": lambda: a.garage_delete_car(body.get("id")),
+            "/api/garage/entry": lambda: a.garage.save_entry(body.get("id"), body.get("entry") or {}),
+            "/api/garage/entry/delete": lambda: a.garage.delete_entry(body.get("id"), body.get("entry_id")),
+            "/api/garage/scan": lambda: a.garage_open_scan(body.get("id"), body.get("entry_id")),
+            "/api/garage/export": a.garage.export,
+            "/api/garage/import": lambda: a.garage.import_(body.get("data")),
         }
         fn = routes.get(self.path)
         if not fn:
@@ -2774,6 +3174,37 @@ pre code { background:none; padding:0; }
 .about .tip p { margin:.25rem 0; }
 .about .fine { font-size:.85rem; color:var(--muted); border-top:1px solid var(--line); padding-top:.7rem; }
 @media (max-width:560px) { .about .tip { flex-direction:column; text-align:center; } }
+.carbar { display:flex; flex-wrap:wrap; align-items:center; gap:.5rem .7rem; background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:.55rem .8rem; margin-bottom:.8rem; font-size:.9rem; }
+.carbar[hidden] { display:none; }
+.carbar.saved { border-color:#b7dcc6; background:#f1faf4; } .carbar.ask { border-color:#f0dca8; background:#fffaf0; }
+.carbar b { font-weight:600; } .carbar .sp { margin-left:auto; display:flex; gap:.4rem; }
+.carbar select, .carbar input[type=text] { width:auto; min-width:11rem; padding:.3rem .45rem; font-size:.88rem; }
+#modal .sheet.wide { max-width:1180px; }
+.gar { display:grid; grid-template-columns:270px minmax(0,1fr); gap:1.2rem; min-height:60vh; }
+.gar h2 { margin:.1rem 0 .6rem; font-size:1.25rem; }
+.gar .cars { border-right:1px solid var(--line); padding-right:1rem; }
+.gar .carItem { display:block; width:100%; text-align:left; margin:0 0 .45rem; padding:.55rem .65rem; border-radius:8px; }
+.gar .carItem.sel { border-color:var(--brand,#1f3a5f); box-shadow:0 0 0 1px var(--brand,#1f3a5f) inset; }
+.gar .carItem .nm { font-weight:600; } .gar .carItem .ds { font-size:.8rem; color:var(--muted); }
+.gar .act-badge { font-size:.7rem; background:#1e7d4f; color:#fff; border-radius:8px; padding:.05rem .4rem; margin-left:.3rem; vertical-align:1px; }
+.gar .tools { display:flex; flex-wrap:wrap; gap:.4rem; margin:.5rem 0 .9rem; }
+.gar .meta { color:var(--muted); font-size:.85rem; margin-bottom:.4rem; }
+.gar .chips { display:flex; gap:.3rem; margin:.4rem 0 .7rem; flex-wrap:wrap; }
+.gar .chips button.on { background:var(--soft); font-weight:600; }
+.gar details.ent { border:1px solid var(--line); border-radius:8px; margin-bottom:.45rem; background:#fff; }
+.gar details.ent > summary { cursor:pointer; padding:.5rem .7rem; display:flex; gap:.6rem; align-items:baseline; list-style:none; }
+.gar details.ent > summary::-webkit-details-marker { display:none; }
+.gar details.ent > summary .ic { width:1.3rem; text-align:center; } .gar details.ent > summary .dt { color:var(--muted); font-size:.82rem; white-space:nowrap; min-width:6.5rem; }
+.gar details.ent > summary .tt { flex:1; } .gar details.ent[open] > summary { border-bottom:1px solid var(--line); }
+.gar .body { padding:.6rem .8rem .8rem; font-size:.92rem; }
+.gar .body .msg { margin:.35rem 0; }
+.gar .kv { display:grid; grid-template-columns:7rem 1fr; gap:.2rem .6rem; margin-bottom:.5rem; } .gar .kv span:nth-child(odd) { color:var(--muted); }
+.gar .codechip { display:inline-block; font-family:monospace; font-size:.85rem; background:var(--soft); border-radius:5px; padding:.05rem .35rem; margin:.1rem .2rem .1rem 0; }
+.gar form .row2 { display:grid; grid-template-columns:1fr 1fr; gap:.6rem; } .gar form label { display:block; font-size:.85rem; color:var(--muted); margin:.5rem 0 .2rem; }
+.gar form input[type=date] { width:100%; border:1px solid var(--line); border-radius:6px; padding:.4rem .5rem; }
+.gar .codepick label { display:inline-flex; gap:.25rem; margin:.1rem .7rem .1rem 0; color:var(--ink); font-family:monospace; }
+.gar .empty-car { color:var(--muted); padding:2rem 0; text-align:center; }
+@media (max-width:820px) { .gar { grid-template-columns:1fr; } .gar .cars { border-right:none; padding-right:0; } }
 @media (max-width:1150px) { main { grid-template-columns:250px minmax(0,1fr); } aside.chat { grid-column:1 / -1; height:70vh; } main { height:auto; } }
 </style>
 </head>
@@ -2781,6 +3212,7 @@ pre code { background:none; padding:0; }
 <header>
   <h1>OnlyScans</h1>
   <span class="ver" id="ver"></span>
+  <button class="small" id="garageBtn">&#128663; Garage</button>
   <button class="small" id="guideBtn">&#128214; Guide</button>
   <button class="small" id="aboutBtn">About</button>
   <div class="key">
@@ -2820,6 +3252,7 @@ pre code { background:none; padding:0; }
   </aside>
 
   <section class="center">
+    <div id="carBar" class="carbar" hidden></div>
     <div class="boxes">
       <div class="box"><div class="t">Check engine light</div><div class="v" id="bMil">-</div></div>
       <div class="box"><div class="t">Codes found</div><div class="v" id="bCodes">-</div></div>
@@ -2938,7 +3371,7 @@ function settings(extra) {
   return Object.assign({ port: $("port").value, make: $("make").value,
                          modules: $("modules").checked, sweep: $("sweep").checked }, extra || {});
 }
-function openModal(html) { $("modalBody").innerHTML = html; $("modal").classList.add("on"); $("modal").querySelector(".sheet").scrollTop = 0; }
+function openModal(html) { $("modal").querySelector(".sheet").classList.remove("wide"); $("modalBody").innerHTML = html; $("modal").classList.add("on"); $("modal").querySelector(".sheet").scrollTop = 0; }
 function closeModal() { $("modal").classList.remove("on"); }
 function download(name, text, type) {
   const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click();
@@ -2974,6 +3407,7 @@ function vehicleText(r) {
 }
 function render() {
   const r = report;
+  renderCarBar();
   if (!r) {
     TABS.forEach(([k]) => { $("p_" + k).innerHTML = `<div class="empty">${EMPTY}</div>`; count(k, 0); });
     return;
@@ -3081,7 +3515,7 @@ function renderChat() {
   const steps = s => (s && s.length) ? `<div class="steps">${s.map(x => "&#9881; " + esc(x)).join("<br>")}</div>` : "";
   log.innerHTML = chat.map(m =>
     m.role === "user" ? `<div class="msg user">${esc(m.text)}</div>` :
-    m.role === "ai" ? `<div class="msg ai">${steps(m.steps)}${md(m.text)}<div class="meta">${esc(MODEL)} - about $${m.cost.toFixed(3)}</div></div>` :
+    m.role === "ai" ? `<div class="msg ai">${steps(m.steps)}${md(m.text)}<div class="meta">${esc(MODEL)} - about $${m.cost.toFixed(3)}${m.saved ? " - saved to " + esc(m.saved) : ""}</div></div>` :
     m.role === "err" ? `<div class="msg err">${steps(m.steps)}&#9888; ${esc(m.text)}</div>` :
     `<div class="note">${esc(m.text)}</div>`).join("") +
     (waiting ? `<div class="msg ai" style="color:var(--muted)"><span class="spin"></span>Looking at the data...</div>` : "");
@@ -3095,7 +3529,7 @@ async function ask(q) {
   try {
     const r = await api("/api/chat", { question: q, settings: settings() });
     if (r.error) chat.push({ role: "err", text: r.error, steps: r.steps });
-    else chat.push({ role: "ai", text: r.text, steps: r.steps, cost: r.cost });
+    else chat.push({ role: "ai", text: r.text, steps: r.steps, cost: r.cost, saved: r.saved_to });
     if (r.report) { report = r.report; render(); }
   } catch (e) { chat.push({ role: "err", text: e.message }); }
   finally { waiting = false; inflight--; setBusy(); renderChat(); }
@@ -3124,6 +3558,181 @@ function pollUpdate(tries) {   // the check runs in the background right after l
   api("/api/update").then(u => { if (u) showUpdate(u); else if (tries > 0) setTimeout(() => pollUpdate(tries - 1), 3000); }).catch(() => {});
 }
 
+// ---------- garage ----------
+let garage = { cars: [], active: null }, gSel = null, gFilter = "all";
+const SHORT = { toyota: "Toyota", honda: "Honda", gm: "GM", chrysler: "Chrysler", ford: "Ford" };
+const KIND = { scan: ["&#128269;", "Scan"], chat: ["&#128172;", "Conversation"], repair: ["&#128295;", "Repair"], maintenance: ["&#128738;", "Maintenance"], note: ["&#128221;", "Note"] };
+function carLine(c) { return c.description || [c.year, SHORT[c.make]].filter(Boolean).join(" ") || (c.vin ? "VIN " + c.vin : ""); }
+function fmtDate(s, time) {
+  if (!s) return "";
+  const d = new Date(s.length === 10 ? s + "T12:00:00" : s);
+  if (isNaN(d)) return s;
+  return d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) + (time ? " " + d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "");
+}
+function pl(n, w) { return n + " " + w + (n === 1 ? "" : "s"); }
+function carById(id) { return garage.cars.find(c => c.id === id); }
+async function loadGarage() { try { garage = await api("/api/garage"); } catch (e) { } renderCarBar(); return garage; }
+
+function renderCarBar() {
+  const bar = $("carBar"), g = report && report.garage, active = carById(garage.active);
+  bar.className = "carbar"; bar.hidden = false;
+  if (g && g.car) {
+    bar.classList.add("saved");
+    bar.innerHTML = g.saved_view
+      ? `<span>&#128197; Viewing a saved scan from <b>${esc(fmtDate(report.scanned_at, true))}</b> &middot; <b>${esc(g.car.name)}</b></span>
+         <span class="sp"><button class="small" data-g="open">Log book</button></span>`
+      : `<span>&#9989; Saved to <b>${esc(g.car.name)}</b>'s log book. Conversations about it are saved there too.</span>
+         <span class="sp"><button class="small" data-g="open">Log book</button></span>`;
+  } else if (g) {
+    bar.classList.add("ask");
+    const opts = garage.cars.map(c => `<option value="${esc(c.id)}"${c.id === g.suggest_car ? " selected" : ""}>${esc(c.name)}</option>`).join("");
+    bar.innerHTML = (g.has_vin ? `<span>&#128663; This car isn't in your garage yet. Save it as</span>` : `<span>&#128663; This vehicle didn't report a VIN, so pick which car it is. Save it as</span>`) +
+      ` <select id="gPick"><option value="">a new car named...</option>${opts}</select>
+       <input type="text" id="gName" value="${esc(g.suggest || "")}" placeholder="Name, like Kathy's car" maxlength="60">
+       <span class="sp"><button class="small primary" data-g="save">Save to garage</button></span>`;
+    const pick = $("gPick"), nm = $("gName");
+    const sync = () => { nm.hidden = !!pick.value; }; pick.onchange = sync; sync();
+  } else if (active) {
+    bar.innerHTML = `<span>&#128663; Working on <b>${esc(active.name)}</b>. New scans of it and your conversations go in its log book.</span>
+      <span class="sp"><button class="small" data-g="open">Log book</button><button class="small" data-g="none">Not this car</button></span>`;
+  } else {
+    bar.hidden = true;
+  }
+}
+$("carBar").onclick = async e => {
+  const b = e.target.closest("button[data-g]"); if (!b) return;
+  if (b.dataset.g === "open") return openGarage((report && report.garage && report.garage.car && report.garage.car.id) || garage.active);
+  if (b.dataset.g === "none") { garage = await api("/api/garage/select", { id: null }); return renderCarBar(); }
+  if (b.dataset.g === "save") {
+    const id = $("gPick").value, name = $("gName").value.trim();
+    if (!id && !name) return alert("Give the car a name, like \"Kathy's car\".");
+    const g = await busy(() => api("/api/garage/save_current", { id, name }));
+    if (!g) return;
+    report.garage = g; await loadGarage();
+    if (chat.length) { chat.push({ role: "note", text: `This conversation is now saved in ${g.car.name}'s log book.` }); renderChat(); }
+  }
+};
+
+function openGarage(id) {
+  gSel = id || gSel || (garage.cars[0] && garage.cars[0].id) || null; gFilter = "all";
+  openModal(`<div class="gar"><div class="cars" id="gCars"></div><div id="gMain"></div></div>`);
+  $("modal").querySelector(".sheet").classList.add("wide");
+  loadGarage().then(() => { renderGarageList(); showCar(gSel); });
+}
+function renderGarageList() {
+  $("gCars").innerHTML = `<h2>&#128663; Garage</h2>` + (garage.cars.length ? garage.cars.map(c =>
+    `<button class="carItem${c.id === gSel ? " sel" : ""}" data-id="${esc(c.id)}"><div class="nm">${esc(c.name)}${c.id === garage.active ? '<span class="act-badge">working on</span>' : ""}</div>
+      <div class="ds">${esc(carLine(c))}</div>
+      <div class="ds">${pl(c.counts.scan, "scan")} &middot; ${pl(c.counts.chat, "conversation")} &middot; ${pl(c.counts.repair, "repair/note")}</div></button>`).join("")
+    : `<p class="meta">No cars yet. Scan a car and click <b>Save to garage</b>, or add one here.</p>`) +
+    `<div class="tools"><button class="small" id="gAdd">+ Add a car</button></div>
+     <div class="tools"><button class="small" id="gBackup">Back up</button><button class="small" id="gRestore">Restore</button>
+     <input type="file" id="gFile" accept=".json,application/json" hidden></div>
+     <p class="meta">Your garage is stored only on this PC. Back it up to move it to another computer.</p>`;
+  $("gCars").querySelectorAll(".carItem").forEach(b => b.onclick = () => { gSel = b.dataset.id; gFilter = "all"; renderGarageList(); showCar(gSel); });
+  $("gAdd").onclick = () => carForm(null);
+  $("gBackup").onclick = async () => { const d = await busy(() => api("/api/garage/export", {})); if (d) download(`onlyscans_garage_${stamp()}.json`, JSON.stringify(d), "application/json"); };
+  $("gRestore").onclick = () => $("gFile").click();
+  $("gFile").onchange = async e => {
+    const f = e.target.files[0]; if (!f) return;
+    let data; try { data = JSON.parse(await f.text()); } catch (x) { return alert("That file isn't a garage backup."); }
+    const r = await busy(() => api("/api/garage/import", { data }));
+    if (r) { alert(`Restored: ${r.added} new car(s), ${r.merged} existing car(s) updated.`); await loadGarage(); renderGarageList(); showCar(gSel); }
+  };
+}
+async function showCar(id) {
+  const main = $("gMain");
+  if (!id) { main.innerHTML = `<div class="empty-car">Pick a car, or add one.</div>`; return; }
+  let car; try { car = await api("/api/garage/car", { id }); } catch (e) { main.innerHTML = `<div class="empty-car">${esc(e.message)}</div>`; return; }
+  const log = car.log.filter(e => gFilter === "all" || (gFilter === "repair" ? ["repair", "maintenance", "note"].includes(e.type) : e.type === gFilter));
+  main.innerHTML = `<h2>${esc(car.name)}</h2>
+    <div class="meta">${esc(carLine(car))}${car.vin && car.description ? " &middot; VIN " + esc(car.vin) : ""} &middot; in the garage since ${esc(fmtDate(car.added))}</div>
+    <div class="tools"><button class="small primary" id="gEntry">+ Add repair or note</button>
+      ${car.id === garage.active ? "" : `<button class="small" id="gWork">Work on this car</button>`}
+      <button class="small" id="gEdit">Rename / edit</button><button class="small danger" id="gDel">Delete car</button></div>
+    <div class="chips" id="gChips">${[["all", "Everything"], ["scan", "Scans"], ["chat", "Conversations"], ["repair", "Repairs & notes"]].map(([k, n]) =>
+      `<button class="small${gFilter === k ? " on" : ""}" data-f="${k}">${n}</button>`).join("")}</div>
+    <div id="gLog">${log.length ? log.map(entryHtml).join("") : `<div class="empty-car">Nothing here yet.</div>`}</div>`;
+  $("gChips").onclick = e => { const b = e.target.closest("button"); if (b) { gFilter = b.dataset.f; showCar(id); } };
+  $("gEntry").onclick = () => entryForm(car, null);
+  if ($("gWork")) $("gWork").onclick = async () => { garage = await api("/api/garage/select", { id }); renderGarageList(); showCar(id); renderCarBar(); };
+  $("gEdit").onclick = () => carForm(car);
+  $("gDel").onclick = async () => {
+    if (!confirm(`Delete ${car.name} and its whole log book (scans, conversations, repairs)?\n\nThis can't be undone. Back up first if you might want it later.`)) return;
+    const g = await busy(() => api("/api/garage/delete", { id })); if (!g) return;
+    garage = g; gSel = null; if (report && report.garage && report.garage.car && report.garage.car.id === id) report.garage = { car: null, suggest: "My car", has_vin: !!report.vin };
+    renderGarageList(); showCar(garage.cars[0] && garage.cars[0].id); renderCarBar();
+  };
+  $("gLog").onclick = async e => {
+    const b = e.target.closest("button[data-a]"); if (!b) return;
+    const ent = car.log.find(x => x.id === b.dataset.id);
+    if (b.dataset.a === "open") { const r = await busy(() => api("/api/garage/scan", { id, entry_id: ent.id })); if (r) { closeModal(); setReport(r); await loadGarage(); } }
+    if (b.dataset.a === "edit") entryForm(car, ent);
+    if (b.dataset.a === "del" && confirm("Delete this log entry?")) { if (await busy(() => api("/api/garage/entry/delete", { id, entry_id: ent.id }))) { await loadGarage(); renderGarageList(); showCar(id); } }
+  };
+}
+function entryHtml(e) {
+  const [ic, label] = KIND[e.type] || ["", e.type];
+  const del = `<button class="small danger" data-a="del" data-id="${esc(e.id)}">Delete</button>`;
+  if (e.type === "scan") {
+    const s = e.summary || {}, n = (s.codes || []).length;
+    const title = `${label}: ${n ? n + " code" + (n > 1 ? "s" : "") : "no codes"}${s.mil_on ? ", check engine light ON" : ""}${s.cleared ? " (then cleared)" : ""}`;
+    return `<details class="ent"><summary><span class="ic">${ic}</span><span class="dt">${esc(fmtDate(e.at, true))}</span><span class="tt">${esc(title)}</span></summary><div class="body">
+      ${s.odometer ? `<div class="kv"><span>Odometer</span><span>${esc(s.odometer)}</span></div>` : ""}
+      ${n ? table([["code", "Code"], ["type", "Type"], ["module", "Module"], ["description", "Description"]], s.codes, "") : "<p>No codes.</p>"}
+      ${s.failed_tests ? `<p>${s.failed_tests} monitor test(s) failed.</p>` : ""}
+      <div class="tools"><button class="small primary" data-a="open" data-id="${esc(e.id)}">Open this scan</button>${del}</div></div></details>`;
+  }
+  if (e.type === "chat") {
+    const msgs = (e.messages || []).map(m => m.role === "user" ? `<div class="msg user">${esc(m.text)}</div>` : `<div class="msg ai">${md(m.text)}</div>`).join("");
+    return `<details class="ent"><summary><span class="ic">${ic}</span><span class="dt">${esc(fmtDate(e.at, true))}</span><span class="tt"><b>${label}:</b> ${esc(e.title || "")}</span></summary><div class="body">
+      ${msgs}<div class="meta">${(e.messages || []).filter(m => m.role === "user").length} question(s) &middot; about $${(e.cost || 0).toFixed(3)}</div>
+      <div class="tools">${del}</div></div></details>`;
+  }
+  const kv = [["Mileage", e.mileage], ["Cost", e.cost], ["Parts", e.parts], ["Fixed codes", (e.codes || []).join(", ")]].filter(x => x[1]);
+  return `<details class="ent"><summary><span class="ic">${ic}</span><span class="dt">${esc(fmtDate(e.at))}</span><span class="tt"><b>${esc(label)}:</b> ${esc(e.title)}</span></summary><div class="body">
+    ${kv.length ? `<div class="kv">${kv.map(([k, v]) => `<span>${k}</span><span>${esc(v)}</span>`).join("")}</div>` : ""}
+    ${e.notes ? md(e.notes) : ""}
+    <div class="tools"><button class="small" data-a="edit" data-id="${esc(e.id)}">Edit</button>${del}</div></div></details>`;
+}
+function entryForm(car, e) {
+  e = e || { type: "repair", at: new Date().toISOString().slice(0, 10), codes: [] };
+  const known = [...new Set(car.log.filter(x => x.type === "scan").flatMap(x => (x.summary.codes || []).map(c => c.code)).concat(e.codes || []))];
+  $("gMain").innerHTML = `<h2>${e.id ? "Edit entry" : "Add to " + esc(car.name) + "'s log book"}</h2><form id="gForm">
+    <div class="row2"><div><label>Type</label><select name="type">${["repair", "maintenance", "note"].map(k => `<option value="${k}"${e.type === k ? " selected" : ""}>${KIND[k][1]}</option>`).join("")}</select></div>
+      <div><label>Date</label><input type="date" name="at" value="${esc(e.at)}"></div></div>
+    <label>What was done</label><input type="text" name="title" maxlength="120" value="${esc(e.title || "")}" placeholder="Replaced upstream O2 sensor (bank 1 sensor 1)">
+    <div class="row2"><div><label>Mileage</label><input type="text" name="mileage" maxlength="20" value="${esc(e.mileage || "")}" placeholder="148,200"></div>
+      <div><label>Cost</label><input type="text" name="cost" maxlength="20" value="${esc(e.cost || "")}" placeholder="$64"></div></div>
+    <label>Parts</label><input type="text" name="parts" maxlength="400" value="${esc(e.parts || "")}" placeholder="Denso 234-9009">
+    ${known.length ? `<label>Codes this was meant to fix</label><div class="codepick">${known.map(c => `<label><input type="checkbox" name="codes" value="${esc(c)}"${(e.codes || []).includes(c) ? " checked" : ""}>${esc(c)}</label>`).join("")}</div>` : ""}
+    <label>Notes</label><textarea name="notes" rows="5" maxlength="4000" placeholder="What you found, what you did, what to watch for">${esc(e.notes || "")}</textarea>
+    <div class="tools" style="margin-top:.8rem"><button class="primary" type="submit">Save</button><button type="button" id="gCancel">Cancel</button></div></form>`;
+  $("gCancel").onclick = () => showCar(car.id);
+  $("gForm").onsubmit = async ev => {
+    ev.preventDefault(); const f = new FormData(ev.target);
+    const entry = { id: e.id, type: f.get("type"), at: f.get("at"), title: f.get("title"), mileage: f.get("mileage"), cost: f.get("cost"), parts: f.get("parts"), notes: f.get("notes"), codes: f.getAll("codes") };
+    if (!entry.title.trim()) return alert("Describe what was done, like \"Replaced upstream O2 sensor\".");
+    if (await busy(() => api("/api/garage/entry", { id: car.id, entry }))) { await loadGarage(); renderGarageList(); showCar(car.id); }
+  };
+}
+function carForm(car) {
+  $("gMain").innerHTML = `<h2>${car ? "Edit " + esc(car.name) : "Add a car"}</h2><form id="gForm">
+    <label>Name (what you call it)</label><input type="text" name="name" maxlength="60" value="${esc(car ? car.name : "")}" placeholder="Kathy's car">
+    <label>Description</label><input type="text" name="description" maxlength="120" value="${esc(car ? car.description || "" : "")}" placeholder="2010 Toyota RAV4 4WD">
+    ${car ? (car.vin ? `<label>VIN</label><div>${esc(car.vin)}</div>` : "") : `<label>VIN (optional; lets scans file themselves automatically)</label><input type="text" name="vin" maxlength="17" placeholder="17 characters">`}
+    <div class="tools" style="margin-top:.8rem"><button class="primary" type="submit">Save</button><button type="button" id="gCancel">Cancel</button></div></form>`;
+  $("gCancel").onclick = () => showCar(gSel);
+  $("gForm").onsubmit = async ev => {
+    ev.preventDefault(); const f = new FormData(ev.target);
+    const body = { id: car && car.id, name: f.get("name"), description: f.get("description"), vin: f.get("vin") || "" };
+    if (!body.name.trim()) return alert("Give the car a name.");
+    if (body.vin && body.vin.trim().length !== 17) return alert("A VIN is 17 characters. Leave it empty if you don't have it.");
+    const r = await busy(() => api(car ? "/api/garage/update" : "/api/garage/add", body));
+    if (r) { gSel = r.id; await loadGarage(); renderGarageList(); showCar(r.id); }
+  };
+}
+
 // ---------- start ----------
 buildTabs(); render(); renderChat();
 $("quick").innerHTML = Object.keys(QUICK).map(k => `<button>${esc(k)}</button>`).join("");
@@ -3140,6 +3749,7 @@ $("jsonBtn").onclick = saveJson;
 $("key").addEventListener("change", sendKey);
 $("remember").addEventListener("change", sendKey);
 $("guideBtn").onclick = () => openModal(`<div class="guide">${md(GUIDE)}</div>`);
+$("garageBtn").onclick = () => openGarage(garage.active);
 $("aboutBtn").onclick = () => {
   openModal($("aboutTpl").innerHTML);
   $("modalBody").querySelector(".aboutVer").textContent = $("ver").textContent || "";
@@ -3148,6 +3758,7 @@ $("modalX").onclick = closeModal;
 $("modal").onclick = e => { if (e.target.id === "modal") closeModal(); };
 document.addEventListener("keydown", e => { if (e.key === "Escape") closeModal(); });
 loadPorts();
+loadGarage();
 pollUpdate(4);
 api("/api/report").then(r => { if (r) { report = r; render(); renderChat(); } }).catch(() => {});
 api("/api/config").then(cfg => {
@@ -3291,6 +3902,19 @@ The panel on the right is an AI mechanic that uses Claude (`claude-sonnet-5-5`, 
 - **Codes (CSV):** one row per code, to open in Excel or read into R. It goes to your browser's Downloads folder.
 - **Full report (JSON):** everything from the scan, including live data and the raw log. Save this before you clear anything.
 - **Clear codes:** fix the cause first. Clearing erases the codes and freeze frame and resets the readiness monitors. If the fault is still there, the light comes back. Permanent codes don't clear this way.
+
+## 6. Garage
+
+The **Garage** keeps a log book for each of your cars: every scan, every AI conversation, and the repairs and maintenance you record.
+
+- **Save a car:** after a scan, the bar above the results says the car isn't in your garage yet. Give it a name you'll recognise, like *Kathy's car*, and click **Save to garage**. The scan, and any conversation you've already had about it, go into its log book.
+- **After that it's automatic.** OnlyScans recognises the car by its VIN. Every new scan of it, and every question you ask the AI mechanic about it, is saved to its log book.
+- **Cars without a VIN** (many before about 2002): the bar asks which car it is. Pick it from the list and click **Save to garage**.
+- **Log repairs and maintenance:** open **Garage**, pick the car and click **+ Add repair or note**. Record the date, what was done, mileage, cost, parts, notes, and which codes it was meant to fix. You can edit or delete entries later.
+- **The AI mechanic reads the log book.** It knows what's been replaced, which codes keep coming back and what you discussed before, so it can say things like "P0171 came back after the O2 sensor you replaced in March."
+- **Old scans:** click **Open this scan** in the log book to bring a past scan back up. You can also ask the AI about it.
+- **Rename / edit** changes the car's name and description, such as "2010 Toyota RAV4 4WD". You can also add a car by hand to keep a log for it before you scan it.
+- **Privacy:** the garage is stored only on this PC, in OnlyScans' settings folder. **Back up** saves everything to one file; **Restore** loads it on another PC, or merges it back.
 
 ## Updates
 
